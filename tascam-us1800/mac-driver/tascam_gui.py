@@ -256,6 +256,9 @@ class TascamSharedBuffer(ctypes.Structure):
         ("master_mute", ctypes.c_uint32),
         ("master_volume", ctypes.c_float),
         ("latency_mode", ctypes.c_uint32),
+        ("hal_io_running", ctypes.c_uint32),
+        ("hal_io_epoch", ctypes.c_uint32),
+        ("hal_io_buffer_frames", ctypes.c_uint32),
     ]
 
 # -----------------------------------------------------------------------------
@@ -394,7 +397,7 @@ class TascamControlConsole(tk.Tk):
                     self.mm = mmap.mmap(fd, ctypes.sizeof(TascamSharedBuffer), mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
                     os.close(fd)
                     self.buf = TascamSharedBuffer.from_buffer(self.mm)
-                    if self.buf.magic != 0x54313830 or self.buf.version != 3:
+                    if self.buf.magic != 0x54313830 or self.buf.version != 4:
                         self.buf = None
                         self.mm.close()
                         self.mm = None

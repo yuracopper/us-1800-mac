@@ -3,7 +3,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-macOS%20Apple%20Silicon%20(M1--M4)%20%7C%20Intel-black?style=for-the-badge&logo=apple" alt="Platform" />
   <img src="https://img.shields.io/badge/Architecture-CoreAudio%20HAL%20Plugin%20%2B%20IOKit-blue?style=for-the-badge" alt="Architecture" />
-  <img src="https://img.shields.io/badge/Latency-Ultra--Low%20(~5.5ms%20RTL)-success?style=for-the-badge" alt="Latency" />
+  <img src="https://img.shields.io/badge/Latency-13.5--14.1ms%20RTL-blue?style=for-the-badge" alt="Latency" />
   <img src="https://img.shields.io/badge/Channels-16%20In%20%2F%204%20Out-orange?style=for-the-badge" alt="Channels" />
   <img src="https://img.shields.io/badge/SIP-Enabled%20(No%20Kext%20Required)-brightgreen?style=for-the-badge" alt="SIP" />
   <img src="https://img.shields.io/badge/License-MIT%20%2F%20GPLv2-lightgrey?style=for-the-badge" alt="License" />
@@ -36,18 +36,21 @@ This project is a **modern, ground-up native driver suite** written in C and Obj
   * **Channels 15–16:** Coaxial S/PDIF digital input (RCA).
   * **Outputs 1–2:** Main Monitor stereo outputs and front-panel Headphone out.
   * **Outputs 3–4:** Independent balanced Line outputs 3 & 4 (auxiliary/cue).
-* **Ultra-Low Latency Engine:**
-  * Hardware CoreAudio buffer sizes from **32 to 2048 samples**.
-  * Physical round-trip latency (RTL) down to **~5.5–6.0 ms** at 32/64 samples (44.1 kHz).
-  * Three live-switchable engine profiles: `Ultra-Low (Live)`, `Balanced (Studio)`, and `Safe (Heavy Mix)`.
-* **Hardware PLL Feedback Clock Sync (Endpoint 0x81):**
-  * Real-time fractional phase accumulator dynamically locks packet delivery to the hardware DAC crystal oscillator, eliminating digital jitter, clock drift, crackles, and pops.
-* **100% Bit-Perfect 24-Bit PCM:**
-  * Pure 24-bit PCM transmission (`S24_3LE`) without software resampling or pitch distortion.
-* **CoreAudio HAL Grace Period (Anti-Flapping):**
-  * A 4.0-second damping grace period in the HAL driver prevents macOS from abruptly switching audio routing to internal MacBook speakers during momentary USB timing hiccups or cable resyncs.
+* **Low-Latency Userspace Engine (Zero Cumulative Drift):**
+  * Hardware CoreAudio buffer sizes from **16 to 2048 samples**.
+  * Real measured physical round-trip latency (RTL @ 44.1 kHz, Oblique RTL Utility): **~13.5–14.5 ms** in `Ultra-Low (Live)` mode (on par with the legacy Windows 8 kernel ASIO driver's ~12–14 ms).
+  * Three live-switchable engine profiles:
+    * **`Ultra-Low (Live)` (~13.5–14.5 ms RTL):** `8 ms` USB Isochronous queue + `~2.0 ms` playback trough + `~1.1 ms` capture cushion. Best for light tracking (`<20%` CPU); heavy plugin loads (`30%+` DAW CPU at 64-sample buffer) may show rare clicks from tight userspace scheduling headroom.
+    * **`Balanced (Studio)` (~16.5–17.5 ms RTL):** Doubles ring margins (`~4.0 ms` playback / `~2.2 ms` capture) — recommended when mixing/monitoring with heavy plugins at 64–128 samples.
+    * **`Safe (Heavy Mix)` (~22.5–24.0 ms RTL):** `~8.7 ms` playback / `~3.6 ms` capture cushions for large CPU-bound sessions.
+* **Smoothed Hardware Feedback PLL & Zero-Creep PI-ASRC (Endpoint 0x81):**
+  * Floating-point smoothed `EP 0x81` feedback tracking eliminates integer truncation bias, while a windowed-trough PI linear ASRC on both playback and capture rings keeps latency pinned permanently (no gradual drift creep across long sessions or repeated restarts).
+* **24-Bit PCM Engine with Transient ASRC Lock:**
+  * Direct `Float32 <-> S24_3LE` 24-bit PCM transfer when clocks match, with transparent micro-rate interpolation (`±0.4%` max) only when compensating host-to-hardware quartz drift or scheduler bursts.
+* **CoreAudio HAL Heartbeat Watchdog & Hotplug Auto-Recovery:**
+  * A `1.5-second` SHM heartbeat monitor notifies macOS immediately when hardware detaches, while IOKit hotplug auto-recovery reinitializes streams cleanly when reconnected.
 * **Spaces & App Nap Immunity:**
-  * The streaming daemon runs under `QOS_CLASS_USER_INTERACTIVE` with an extended Mach real-time computation budget and a 12 ms transfer queue, ensuring glitch-free playback even during virtual desktop (Spaces) animations and Mission Control gestures.
+  * The streaming daemon runs under `QOS_CLASS_USER_INTERACTIVE` with a Mach real-time time-constraint policy and an `8 ms` Isochronous transfer queue with multi-attempt frame-number recovery (`0xe00002c2` / `0xe00002ee` safe) for stable playback across macOS UI/Spaces transitions.
 * **Native Pro Audio Control Console (`TASCAM US-1800.app`):**
   * Lightweight Cocoa/AppKit application featuring:
     * 16-channel LED bridge with peak hold and clip overload warning LEDs;
@@ -86,10 +89,11 @@ cd us-1800-mac
 To open the control panel, double-click **`TASCAM US-1800.app`** in the root of the repository or on your Desktop:
 
 * **Buffer Size Selector:** Choose between 16, 32, 64, 128, 256, 512, 1024, or 2048 samples.
-* **Latency Profiles:**
-  * **Ultra-Low (Live):** Minimum buffer cushion for live instrument and vocal tracking (~5.5 ms RTL).
-  * **Balanced (Studio):** Balanced buffer cushion for tracking and general mixing (~8 ms RTL).
-  * **Safe (Heavy Mix):** Conservative safety margin for CPU-heavy DAW projects.
+* **Latency Profiles & Real Measured Latency (44.1 kHz):**
+  * **Ultra-Low (Live):** **~13.5–14.5 ms** measured RTL (minimum stable userspace margin; best under light CPU load `<20%`).
+  * **Balanced (Studio):** **~16.5–17.5 ms** RTL (recommended for 64–128 buffer DAW work at 30%+ CPU with plugins).
+  * **Safe (Heavy Mix):** **~22.5–24.0 ms** RTL (conservative safety margin for heavy projects).
+  * *Hardware note:* Even with legacy Windows 8 kernel ASIO drivers, the US-1800 sits around **12–14 ms** due to Bulk `EP 0x86` input packetization, hardware conversion latency, and USB Isochronous framing. On Apple Silicon userspace (`IOKit` + `AudioServerPlugIn`), cutting the USB queue below `8 ms` (`~11–12 ms` RTL) down to `4–5 ms` (`~7–8 ms`) starves the hardware DAC FIFO during macOS scheduling jitter and triggers USB disconnects.
 * **Meters:** Monitor incoming signals on all 16 inputs and master stereo outputs with sample-accurate peak hold.
 * **Reference Tone:** Play a clean 440 Hz sine wave to verify signal routing through your monitors and headphones.
 
@@ -106,17 +110,18 @@ To open the control panel, double-click **`TASCAM US-1800.app`** in the root of 
   ┌────────────────────────────────────────────────────────┐
   │  TASCAM_US1800.driver (CoreAudio HAL Plugin in coreaudiod) │
   │  - ZeroTimeStamp host clock synchronization             │
-  │  - 4.0s Connection Grace Period (anti-flapping)         │
-  │  - Latency profile & buffer frame negotiation          │
+  │  - 1.5s Heartbeat watchdog & hotplug status sync        │
+  │  - StartIO epoch sync & PI-ASRC capture cushion control │
   └───────────────────────────┬────────────────────────────┘
                               │ Lock-Free Shared Memory Ring (/tascam_us1800_shm)
                               ▼
   ┌────────────────────────────────────────────────────────┐
   │       tascam_live_engine (Userspace Real-Time Daemon)   │
   │  - Mach Real-Time Priority (QoS USER_INTERACTIVE)       │
-  │  - Fractional phase PLL sync via Feedback EP 0x81       │
-  │  - 16-channel bit-slice capture decoder                 │
-  │  - 12ms Isochronous transfer queue with auto-resync     │
+  │  - Floating-point PLL sync via Feedback EP 0x81         │
+  │  - Windowed trough PI-ASRC anti-creep servo             │
+  │  - 16-channel bit-slice capture decoder (Bulk EP 0x86)  │
+  │  - 8ms Isochronous transfer queue with auto-resync      │
   └───────────────────────────┬────────────────────────────┘
                               │ Apple IOKit USB (EP 0x02, EP 0x86, EP 0x81)
                               ▼

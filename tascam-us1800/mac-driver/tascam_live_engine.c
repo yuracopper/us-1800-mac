@@ -64,7 +64,7 @@
 #define EP_AUDIO_OUT                 0x02
 #define EP_AUDIO_IN                  0x86
 
-#define NUM_PLAYBACK_XFERS   12
+#define NUM_PLAYBACK_XFERS   8
 #define ISOC_FRAMES_PER_XFER 8
 #define MAX_FRAMES_PER_PKT   24
 #define PLAYBACK_CHANNELS    4
@@ -85,8 +85,10 @@ static inline bool is_usb_fatal_error(IOReturn res) {
     /* Isochronous timing & stall codes are non-fatal, recoverable in-flight: */
     if (res == (IOReturn)0xe00002ee) return false; /* isoc frame time passed */
     if (res == (IOReturn)0xe000404f) return false; /* pipe stall */
+    if (res == (IOReturn)0xe000404c) return false; /* isoc over/underflow */
     if (res == (IOReturn)0xe00002eb) return false; /* aborted transfer */
     if (res == (IOReturn)0xe00002ed) return false; /* bulk NAK / transaction timeout */
+    if (res == (IOReturn)0xe00002c2) return false; /* transient frame window miss (recoverable via resync) */
     if (res == (IOReturn)0xe00002e8) return false; /* data underrun */
     if (res == (IOReturn)0xe00002e7) return false; /* data overrun */
 
@@ -95,7 +97,6 @@ static inline bool is_usb_fatal_error(IOReturn res) {
     if (res == (IOReturn)0xe00002d7) return true;  /* kIOReturnNotAttached */
     if (res == (IOReturn)0xe00002d5) return true;  /* kIOReturnOffline */
     if (res == (IOReturn)0xe00002bc) return true;  /* kIOReturnError */
-    if (res == (IOReturn)0xe00002c2) return true;  /* kIOReturnBadArgument */
     return false;
 }
 
@@ -141,6 +142,7 @@ static int g_pipe_fb = -1;
 
 static int g_rate = 44100;
 static _Atomic uint32_t g_freq_q16 = ((uint64_t)44100 << 16) / 8000;
+static double g_fb_freq_q16_smooth = ((double)44100 * 65536.0) / 8000.0;
 static uint32_t g_phase_accum = 0;
 static bool g_feedback_synced = false;
 static int g_fb_skip = 8;
@@ -148,7 +150,8 @@ static UInt64 g_next_isoc_frame = 0;
 
 static void update_rate_accumulator_constants(int rate) {
     g_rate = rate;
-    atomic_store_explicit(&g_freq_q16, ((uint64_t)rate << 16) / 8000, memory_order_relaxed);
+    g_fb_freq_q16_smooth = ((double)rate * 65536.0) / 8000.0;
+    atomic_store_explicit(&g_freq_q16, (uint32_t)(g_fb_freq_q16_smooth + 0.5), memory_order_relaxed);
     g_phase_accum = 0;
     g_feedback_synced = false;
     g_fb_skip = 8;
@@ -157,6 +160,25 @@ static void update_rate_accumulator_constants(int rate) {
 static TascamSharedBuffer *g_shm = NULL;
 
 static bool s_buffering = true;
+static uint32_t s_warmup_xfers = 0;
+static uint32_t s_last_io_epoch = 0;
+static uint32_t s_idle_count = 0;
+static double   s_pb_frac = 0.0;
+static double   s_pb_step = 1.0;
+static double   s_pb_bias = 0.0;
+static uint32_t s_drift_counter = 0;
+static uint32_t s_window_min_avail = 999999;
+
+static void reset_playback_sync_state(void) {
+    s_buffering = true;
+    s_warmup_xfers = 0;
+    s_idle_count = 0;
+    s_pb_frac = 0.0;
+    s_pb_step = 1.0;
+    s_pb_bias = 0.0;
+    s_drift_counter = 0;
+    s_window_min_avail = 999999;
+}
 
 /* Chime generator state */
 static double g_chime_phase = 0.0;
@@ -310,7 +332,7 @@ static void on_bulk_complete(void *refCon, IOReturn result, void *arg0) {
         return;
     }
 
-    if ((result == (IOReturn)0xe000404f || result == (IOReturn)0xe00002ed) && g_if1) {
+    if (result == (IOReturn)0xe000404f && g_if1) {
         (*g_if1)->ClearPipeStallBothEnds(g_if1, g_pipe_bulk_in);
     }
 
@@ -360,7 +382,7 @@ static void queue_bulk_read(int buf_idx) {
             g_disconnected = 1;
             return;
         }
-        if ((kr == (kern_return_t)0xe000404f || kr == (kern_return_t)0xe00002ed) && g_if1) {
+        if (kr == (kern_return_t)0xe000404f && g_if1) {
             (*g_if1)->ClearPipeStallBothEnds(g_if1, g_pipe_bulk_in);
         }
         kr = (*g_if1)->ReadPipeAsync(
@@ -373,6 +395,14 @@ static void queue_bulk_read(int buf_idx) {
     }
 }
 
+static void resync_playback_force(int extra_ahead) {
+    if (!g_if0) return;
+    UInt64 f = 0;
+    AbsoluteTime t;
+    (*g_if0)->GetBusFrameNumber(g_if0, &f, &t);
+    g_next_isoc_frame = f + (UInt64)(4 + extra_ahead);
+}
+
 static void resync_playback(void) {
     if (!g_if0) return;
     UInt64 f = 0;
@@ -381,6 +411,14 @@ static void resync_playback(void) {
     if (g_next_isoc_frame < f + 3 || g_next_isoc_frame > f + 28) {
         g_next_isoc_frame = f + 4;
     }
+}
+
+static void resync_fb_force(int extra_ahead) {
+    if (!g_if1) return;
+    UInt64 f = 0;
+    AbsoluteTime t;
+    (*g_if1)->GetBusFrameNumber(g_if1, &f, &t);
+    g_fb_next_frame = f + (UInt64)(4 + extra_ahead);
 }
 
 static void resync_fb(void) {
@@ -397,34 +435,28 @@ static void on_fb_complete(void *refCon, IOReturn result, void *arg0);
 
 static void submit_fb(FbXfer *x) {
     if (!g_if1 || g_disconnected || !g_running || g_pipe_fb <= 0) return;
-    x->frames[0].frStatus = 0;
-    x->frames[0].frReqCount = 3;
-    x->frames[0].frActCount = 0;
-    x->frames[0].frTimeStamp.hi = 0;
-    x->frames[0].frTimeStamp.lo = 0;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        x->frames[0].frStatus = 0;
+        x->frames[0].frReqCount = 3;
+        x->frames[0].frActCount = 0;
+        x->frames[0].frTimeStamp.hi = 0;
+        x->frames[0].frTimeStamp.lo = 0;
 
-    x->start_frame = g_fb_next_frame;
-    g_fb_next_frame += 1;
-
-    kern_return_t kr = (*g_if1)->LowLatencyReadIsochPipeAsync(
-        g_if1, g_pipe_fb, x->buf, x->start_frame,
-        1, 1, x->frames, on_fb_complete, x);
-
-    if (kr != kIOReturnSuccess) {
-        if (is_usb_fatal_error(kr)) {
-            fprintf(stderr, "[!] submit_fb fatal error: 0x%08x\n", kr);
-            g_disconnected = 1;
-            return;
+        if (attempt > 0) {
+            resync_fb_force(attempt * 2);
         }
-        resync_fb();
         x->start_frame = g_fb_next_frame;
         g_fb_next_frame += 1;
-        kr = (*g_if1)->LowLatencyReadIsochPipeAsync(
+
+        kern_return_t kr = (*g_if1)->LowLatencyReadIsochPipeAsync(
             g_if1, g_pipe_fb, x->buf, x->start_frame,
             1, 1, x->frames, on_fb_complete, x);
-        if (kr != kIOReturnSuccess && is_usb_fatal_error(kr)) {
-            fprintf(stderr, "[!] submit_fb retry fatal error: 0x%08x\n", kr);
+        if (kr == kIOReturnSuccess) return;
+        if (is_usb_fatal_error(kr)) {
+            fprintf(stderr, "[!] submit_fb%s fatal error: 0x%08x\n",
+                    (attempt > 0) ? " retry" : "", kr);
             g_disconnected = 1;
+            return;
         }
     }
 }
@@ -449,18 +481,18 @@ static void on_fb_complete(void *refCon, IOReturn result, void *arg0) {
                 g_fb_skip--;
             } else {
                 uint32_t sum_frames_3ms = (uint32_t)d[0] + (uint32_t)d[1] + (uint32_t)d[2];
-                uint32_t expected_nominal = (uint32_t)((g_rate * 3) / 1000);
-                if (sum_frames_3ms >= expected_nominal - 20 && sum_frames_3ms <= expected_nominal + 20) {
-                    uint32_t target_freq_q16 = (sum_frames_3ms << 16) / 24;
-                    uint32_t cur = atomic_load_explicit(&g_freq_q16, memory_order_relaxed);
-                    /* PLL filter: 3/4 old + 1/4 new */
-                    uint32_t next = (cur * 3 + target_freq_q16) / 4;
-                    atomic_store_explicit(&g_freq_q16, next, memory_order_relaxed);
+                uint32_t expected_nominal = (uint32_t)((g_rate * 3 + 500) / 1000);
+                if (sum_frames_3ms + 6 >= expected_nominal && sum_frames_3ms <= expected_nominal + 6) {
+                    /* Floating-point smoothed PLL prevents integer truncation downward bias */
+                    double target_freq_q16 = ((double)sum_frames_3ms * 65536.0) / 24.0;
+                    g_fb_freq_q16_smooth = g_fb_freq_q16_smooth * (63.0 / 64.0) + target_freq_q16 * (1.0 / 64.0);
+                    atomic_store_explicit(&g_freq_q16, (uint32_t)(g_fb_freq_q16_smooth + 0.5), memory_order_relaxed);
                     g_feedback_synced = true;
                 }
             }
         }
-    } else if (result == (IOReturn)0xe00002ee || result == (IOReturn)0xe00002eb || result == (IOReturn)0xe000404c) {
+    } else if (result == (IOReturn)0xe00002ee || result == (IOReturn)0xe00002eb ||
+               result == (IOReturn)0xe000404c || result == (IOReturn)0xe00002c2) {
         resync_fb();
     }
     if (g_running && !g_disconnected && g_if1 && g_pipe_fb > 0) {
@@ -484,7 +516,8 @@ static void on_pb_complete(void *ref, IOReturn result, void *arg0) {
         (*g_if0)->ClearPipeStallBothEnds(g_if0, g_pipe_out);
     }
 
-    if (result == (IOReturn)0xe00002ee || result == (IOReturn)0xe00002eb || result == (IOReturn)0xe000404c) {
+    if (result == (IOReturn)0xe00002ee || result == (IOReturn)0xe00002eb ||
+        result == (IOReturn)0xe000404c || result == (IOReturn)0xe00002c2) {
         resync_playback();
     } else if (result != kIOReturnSuccess) {
         static uint32_t s_err_count = 0;
@@ -536,7 +569,7 @@ static void submit_playback(PlaybackXfer *x) {
         atomic_store_explicit(&g_shm->cmd_chime_test, 0, memory_order_relaxed);
         g_chime_frames_left = g_rate * 2; /* 2 seconds of test tone */
         g_chime_phase = 0.0;
-        s_buffering = true;
+        reset_playback_sync_state();
     }
 
     if (g_chime_frames_left > 0) {
@@ -568,38 +601,39 @@ static void submit_playback(PlaybackXfer *x) {
     } else if (g_shm) {
         uint32_t wr = atomic_load_explicit(&g_shm->pb_wr, memory_order_acquire);
         uint32_t rd = atomic_load_explicit(&g_shm->pb_rd, memory_order_relaxed);
+        uint32_t hal_running = atomic_load_explicit(&g_shm->hal_io_running, memory_order_acquire);
+        uint32_t cur_epoch = atomic_load_explicit(&g_shm->hal_io_epoch, memory_order_acquire);
+
+        if (cur_epoch != s_last_io_epoch) {
+            s_last_io_epoch = cur_epoch;
+            rd = wr;
+            atomic_store_explicit(&g_shm->pb_rd, rd, memory_order_release);
+            reset_playback_sync_state();
+        }
+
         uint32_t avail = (wr - rd) & TASCAM_RING_MASK;
 
-        /* Low-latency dynamic target cushion: tracks DAW buffer size directly */
-        uint32_t buf_sz = atomic_load_explicit(&g_shm->buffer_frame_size, memory_order_relaxed);
-        if (buf_sz < 16) buf_sz = 16;
-        if (buf_sz > 2048) buf_sz = 2048;
+        uint32_t io_buf = atomic_load_explicit(&g_shm->hal_io_buffer_frames, memory_order_relaxed);
+        if (io_buf < 16 || io_buf > 2048) {
+            io_buf = atomic_load_explicit(&g_shm->buffer_frame_size, memory_order_relaxed);
+        }
+        if (io_buf < 16) io_buf = 16;
+        if (io_buf > 2048) io_buf = 2048;
 
         uint32_t mode = atomic_load_explicit(&g_shm->latency_mode, memory_order_relaxed);
-        uint32_t target_cushion;
+        uint32_t target_floor;
         if (mode == TASCAM_MODE_LOW_LATENCY) {
-            /* Mode 0: Ultra-Low Latency (Live, ~5-6ms physical RTL) */
-            target_cushion = buf_sz * 2;
-            if (target_cushion < 128) target_cushion = 128;
-            if (target_cushion > 1024) target_cushion = 1024;
+            target_floor = 88;   /* ~2.0ms standing trough before next CoreAudio WriteMix */
         } else if (mode == TASCAM_MODE_BALANCED) {
-            /* Mode 1: Balanced Studio (~8-10ms RTL) */
-            target_cushion = buf_sz * 3;
-            if (target_cushion < 256) target_cushion = 256;
-            if (target_cushion > 2048) target_cushion = 2048;
+            target_floor = 176;  /* ~4.0ms */
         } else {
-            /* Mode 2: Safe Conservative (Solid buffer protection) */
-            target_cushion = buf_sz * 4;
-            if (target_cushion < 512) target_cushion = 512;
-            if (target_cushion > 4096) target_cushion = 4096;
+            target_floor = 384;  /* ~8.7ms */
         }
 
         const char *env_cushion = getenv("TASCAM_CUSHION_FRAMES");
         if (env_cushion && atoi(env_cushion) > 0) {
-            target_cushion = (uint32_t)atoi(env_cushion);
+            target_floor = (uint32_t)atoi(env_cushion);
         }
-
-        static uint32_t s_idle_count = 0;
 
         /* Underrun check: if rd has overtaken wr, avail is near 32768 */
         if (avail > 32000) {
@@ -609,150 +643,202 @@ static void submit_playback(PlaybackXfer *x) {
         }
 
         if (avail == 0) {
-            /* Output silence on momentary starvation */
+            /* Output silence on momentary starvation or stopped HAL stream */
             memset(x->audio, 0, total_bytes);
             for (int c = 0; c < 4; c++) g_shm->out_peak[c] *= 0.995f;
+            s_warmup_xfers = 0;
             s_idle_count++;
-            if (s_idle_count >= 150) { /* 150ms of silence = stream genuinely stopped/idle */
-                s_buffering = true;
+            if ((hal_running == 0 && s_idle_count >= 10) || s_idle_count >= 150) {
+                reset_playback_sync_state();
                 rd = wr;
-                atomic_store_explicit(&g_shm->pb_rd, wr, memory_order_release);
+                atomic_store_explicit(&g_shm->pb_rd, rd, memory_order_release);
             }
         } else {
             s_idle_count = 0;
 
-            /* While buffering after genuine silence, wait for safety cushion to fill before playing */
+            /* While buffering after silence/StartIO, pre-fill target_floor before unmuting */
             if (s_buffering) {
-                if (avail < (target_cushion / 2)) {
+                s_warmup_xfers++;
+                if (avail < target_floor || s_warmup_xfers < 2) {
                     memset(x->audio, 0, total_bytes);
                     for (int c = 0; c < 4; c++) g_shm->out_peak[c] *= 0.995f;
                 } else {
-                    /* Cushion filled! Start playback cleanly without skipping any audio */
+                    /* Trim excess CoreAudio startup pre-roll silently before unmuting */
+                    uint32_t max_start = target_floor + io_buf + 128;
+                    if (avail > max_start && avail <= 32000) {
+                        uint32_t start_keep = target_floor + io_buf;
+                        rd = (wr - start_keep) & TASCAM_RING_MASK;
+                        avail = start_keep;
+                        atomic_store_explicit(&g_shm->pb_rd, rd, memory_order_release);
+                    }
                     s_buffering = false;
+                    s_pb_frac = 0.0;
+                    s_pb_step = 1.0;
+                    s_drift_counter = 0;
+                    s_window_min_avail = avail;
                 }
             }
 
             if (!s_buffering && avail > 0) {
+                float peak[4] = {0};
+                uint32_t written_frames = 0;
+                uint32_t consumed = 0;
+                bool use_exact = (s_pb_step == 1.0 && s_pb_frac == 0.0);
 
-        /* Backlog recovery: ONLY trigger if a massive backlog accumulated
-           (e.g. system sleep, track scrub, or audio server freeze > 350ms = 16384 frames).
-           NEVER chop normal macOS buffer bursts (1000-4000 frames)! */
-        if (avail > 16384 && avail <= 32000) {
-            rd = (wr - target_cushion) & TASCAM_RING_MASK;
-            avail = target_cushion;
-            atomic_store_explicit(&g_shm->pb_rd, rd, memory_order_release);
-        }
+                if (use_exact) {
+                    int frames_to_read = (avail < (uint32_t)req_frames) ? (int)avail : req_frames;
+                    for (int f = 0; f < frames_to_read; f++) {
+                        uint32_t slot = (rd + f) & TASCAM_RING_MASK;
+                        const float *src = &g_shm->pb_ring[slot * TASCAM_OUT_CHANNELS];
+                        uint8_t *dst = x->audio + (f * PLAYBACK_FRAME_SIZE);
+                        for (int c = 0; c < 4; c++) {
+                            float val = src[c];
+                            if (val > 1.0f) val = 1.0f;
+                            if (val < -1.0f) val = -1.0f;
+                            int32_t s24 = (int32_t)(val * 8388607.0f);
+                            dst[c * 3 + 0] = (uint8_t)(s24 & 0xFF);
+                            dst[c * 3 + 1] = (uint8_t)((s24 >> 8) & 0xFF);
+                            dst[c * 3 + 2] = (uint8_t)((s24 >> 16) & 0xFF);
+                            float abs_v = fabsf(val);
+                            if (abs_v > peak[c]) peak[c] = abs_v;
+                        }
+                    }
+                    written_frames = (uint32_t)frames_to_read;
+                    consumed = (uint32_t)frames_to_read;
+                } else {
+                    for (int f = 0; f < req_frames; f++) {
+                        double pos = s_pb_frac + (double)f * s_pb_step;
+                        uint32_t idx0 = (uint32_t)pos;
+                        if (idx0 >= avail) break;
+                        float frac = (float)(pos - (double)idx0);
+                        uint32_t s0 = (rd + idx0) & TASCAM_RING_MASK;
+                        uint32_t s1 = (idx0 + 1 < avail) ? ((rd + idx0 + 1) & TASCAM_RING_MASK) : s0;
+                        const float *p0 = &g_shm->pb_ring[s0 * TASCAM_OUT_CHANNELS];
+                        const float *p1 = &g_shm->pb_ring[s1 * TASCAM_OUT_CHANNELS];
+                        uint8_t *dst = x->audio + (f * PLAYBACK_FRAME_SIZE);
+                        for (int c = 0; c < 4; c++) {
+                            float val = p0[c] + frac * (p1[c] - p0[c]);
+                            if (val > 1.0f) val = 1.0f;
+                            if (val < -1.0f) val = -1.0f;
+                            int32_t s24 = (int32_t)(val * 8388607.0f);
+                            dst[c * 3 + 0] = (uint8_t)(s24 & 0xFF);
+                            dst[c * 3 + 1] = (uint8_t)((s24 >> 8) & 0xFF);
+                            dst[c * 3 + 2] = (uint8_t)((s24 >> 16) & 0xFF);
+                            float abs_v = fabsf(val);
+                            if (abs_v > peak[c]) peak[c] = abs_v;
+                        }
+                        written_frames++;
+                    }
+                    if ((int)written_frames == req_frames) {
+                        double end_pos = s_pb_frac + (double)req_frames * s_pb_step;
+                        consumed = (uint32_t)end_pos;
+                        if (consumed >= avail) {
+                            consumed = avail;
+                            s_pb_frac = 0.0;
+                        } else {
+                            s_pb_frac = end_pos - (double)consumed;
+                        }
+                    } else {
+                        consumed = avail;
+                        s_pb_frac = 0.0;
+                    }
+                }
 
-        int frames_to_read = req_frames;
-        if (avail < (uint32_t)req_frames) {
-            frames_to_read = (int)avail;
-        }
+                /* If momentarily short on frames, smoothly fade out tail to eliminate clicks */
+                if ((int)written_frames < req_frames) {
+                    int wt = (int)written_frames;
+                    int fade_len = (wt < 16) ? wt : 16;
+                    for (int i = 0; i < fade_len; i++) {
+                        int f = (wt - fade_len) + i;
+                        float gain = (float)(fade_len - 1 - i) / (float)fade_len;
+                        uint8_t *p = x->audio + (f * PLAYBACK_FRAME_SIZE);
+                        for (int c = 0; c < 4; c++) {
+                            int32_t s = (int32_t)(p[c*3+0] | (p[c*3+1] << 8) | (p[c*3+2] << 16));
+                            if (s & 0x800000) s |= 0xFF000000;
+                            s = (int32_t)(s * gain);
+                            p[c*3+0] = (uint8_t)(s & 0xFF);
+                            p[c*3+1] = (uint8_t)((s >> 8) & 0xFF);
+                            p[c*3+2] = (uint8_t)((s >> 16) & 0xFF);
+                        }
+                    }
+                    memset(x->audio + (wt * PLAYBACK_FRAME_SIZE), 0,
+                           (req_frames - wt) * PLAYBACK_FRAME_SIZE);
+                }
 
-        float peak[4] = {0};
+                rd = (rd + consumed) & TASCAM_RING_MASK;
+                uint32_t rem = (avail >= consumed) ? (avail - consumed) : 0;
 
-        /* 100% BIT-PERFECT 1:1 DIRECT PCM CONVERSION - ZERO ARTIFACTS */
-        for (int f = 0; f < frames_to_read; f++) {
-            uint32_t slot = (rd + f) & TASCAM_RING_MASK;
-            const float *src = &g_shm->pb_ring[slot * TASCAM_OUT_CHANNELS];
-            uint8_t *dst = x->audio + (f * PLAYBACK_FRAME_SIZE);
+                /* Windowed trough ASRC servo (~150ms window spans >=3 CoreAudio cycles even at 2048).
+                   Pins pb_ring floor at target_floor smoothly with zero sample drops or clicks. */
+                if (rem < s_window_min_avail) s_window_min_avail = rem;
+                if (++s_drift_counter >= 150) {
+                    s_drift_counter = 0;
+                    if (s_window_min_avail > target_floor + 512 && s_window_min_avail < 32000) {
+                        rd = (wr - (target_floor + 64)) & TASCAM_RING_MASK;
+                        s_pb_frac = 0.0;
+                        s_pb_step = 1.0;
+                        s_pb_bias = 0.0;
+                    } else if (s_window_min_avail < 32000) {
+                        int32_t err = (int32_t)s_window_min_avail - (int32_t)target_floor;
+                        double prop = 0.0;
+                        if (err > 12 || err < -12) {
+                            double norm_err = (double)err / (double)g_rate;
+                            s_pb_bias += norm_err * 0.25;
+                            if (s_pb_bias > 0.002) s_pb_bias = 0.002;
+                            if (s_pb_bias < -0.002) s_pb_bias = -0.002;
+                            prop = norm_err * 2.0;
+                            if (prop > 0.003) prop = 0.003;
+                            if (prop < -0.003) prop = -0.003;
+                        }
+                        double target_step = 1.0 + s_pb_bias + prop;
+                        if (target_step > 1.004) target_step = 1.004;
+                        if (target_step < 0.996) target_step = 0.996;
+                        s_pb_step = s_pb_step * 0.5 + target_step * 0.5;
+                        if (fabs(s_pb_step - 1.0) < 0.00003 && prop == 0.0 && fabs(s_pb_bias) < 0.00003) {
+                            s_pb_step = 1.0;
+                            if (s_pb_frac < 0.02 || s_pb_frac > 0.98) s_pb_frac = 0.0;
+                        }
+                    }
+                    s_window_min_avail = 999999;
+                }
 
-            for (int c = 0; c < 4; c++) {
-                float val = src[c];
-                if (val > 1.0f) val = 1.0f;
-                if (val < -1.0f) val = -1.0f;
-                int32_t s24 = (int32_t)(val * 8388607.0f);
-
-                dst[c * 3 + 0] = (uint8_t)(s24 & 0xFF);
-                dst[c * 3 + 1] = (uint8_t)((s24 >> 8) & 0xFF);
-                dst[c * 3 + 2] = (uint8_t)((s24 >> 16) & 0xFF);
-
-                float abs_v = fabsf(val);
-                if (abs_v > peak[c]) peak[c] = abs_v;
-            }
-        }
-
-        /* If momentarily short on frames, smoothly fade out tail to eliminate vinyl crackle */
-        if (frames_to_read < req_frames) {
-            int fade_len = (frames_to_read < 16) ? frames_to_read : 16;
-            for (int i = 0; i < fade_len; i++) {
-                int f = (frames_to_read - fade_len) + i;
-                float gain = (float)(fade_len - 1 - i) / (float)fade_len;
-                uint8_t *p = x->audio + (f * PLAYBACK_FRAME_SIZE);
+                atomic_store_explicit(&g_shm->pb_rd, rd, memory_order_release);
                 for (int c = 0; c < 4; c++) {
-                    int32_t s = (int32_t)(p[c*3+0] | (p[c*3+1] << 8) | (p[c*3+2] << 16));
-                    if (s & 0x800000) s |= 0xFF000000;
-                    s = (int32_t)(s * gain);
-                    p[c*3+0] = (uint8_t)(s & 0xFF);
-                    p[c*3+1] = (uint8_t)((s >> 8) & 0xFF);
-                    p[c*3+2] = (uint8_t)((s >> 16) & 0xFF);
+                    if (peak[c] > g_shm->out_peak[c]) {
+                        g_shm->out_peak[c] = peak[c];
+                    } else {
+                        g_shm->out_peak[c] *= 0.998f;
+                    }
                 }
             }
-            memset(x->audio + (frames_to_read * PLAYBACK_FRAME_SIZE), 0,
-                   (req_frames - frames_to_read) * PLAYBACK_FRAME_SIZE);
         }
-
-        /* Advance rd by EXACTLY frames_to_read: zero pitch drift */
-        rd = (rd + frames_to_read) & TASCAM_RING_MASK;
-
-        /* Robust window-based clock drift tracker (immune to CoreAudio burst jitter) */
-        static uint32_t s_drift_counter = 0;
-        static uint32_t s_window_min_avail = 999999;
-        if (avail < s_window_min_avail) s_window_min_avail = avail;
-
-        if (++s_drift_counter >= 1000) { /* Check once per second (1000 x 1ms transfers) */
-            s_drift_counter = 0;
-            uint32_t safe_floor = target_cushion / 3;
-            if (safe_floor < 32) safe_floor = 32;
-
-            if (s_window_min_avail > target_cushion + (target_cushion / 2) && s_window_min_avail < 16384) {
-                /* Host CoreAudio is clocking slightly faster than USB hardware, gently advance 1 frame */
-                rd = (rd + 1) & TASCAM_RING_MASK;
-            } else if (s_window_min_avail < safe_floor && s_window_min_avail > 10) {
-                /* Host CoreAudio is clocking slightly slower than USB hardware, gently hold 1 frame */
-                rd = (rd - 1) & TASCAM_RING_MASK;
-            }
-            s_window_min_avail = 999999;
-        }
-
-        atomic_store_explicit(&g_shm->pb_rd, rd, memory_order_release);
-        for (int c = 0; c < 4; c++) {
-            if (peak[c] > g_shm->out_peak[c]) {
-                g_shm->out_peak[c] = peak[c];
-            } else {
-                g_shm->out_peak[c] *= 0.998f;
-            }
-        }
-        }
+    } else {
+        memset(x->audio, 0, total_bytes);
     }
-} else {
-    memset(x->audio, 0, total_bytes);
-}
 
-    x->start_frame = g_next_isoc_frame;
-    g_next_isoc_frame += 1;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) {
+            for (int i = 0; i < ISOC_FRAMES_PER_XFER; i++) {
+                x->frames[i].frStatus = 0;
+                x->frames[i].frActCount = 0;
+            }
+            resync_playback_force(attempt * 2);
+        }
+        x->start_frame = g_next_isoc_frame;
+        g_next_isoc_frame += 1;
 
-    kern_return_t kr = (*g_if0)->LowLatencyWriteIsochPipeAsync(
-        g_if0, g_pipe_out, x->audio, x->start_frame,
-        ISOC_FRAMES_PER_XFER, 1, x->frames, on_pb_complete, x);
-
-    if (kr != kIOReturnSuccess) {
+        kern_return_t kr = (*g_if0)->LowLatencyWriteIsochPipeAsync(
+            g_if0, g_pipe_out, x->audio, x->start_frame,
+            ISOC_FRAMES_PER_XFER, 1, x->frames, on_pb_complete, x);
+        if (kr == kIOReturnSuccess) return;
         if (is_usb_fatal_error(kr)) {
-            fprintf(stderr, "[!] submit_playback fatal error: 0x%08x\n", kr);
+            fprintf(stderr, "[!] submit_playback%s fatal error: 0x%08x\n",
+                    (attempt > 0) ? " retry" : "", kr);
             g_disconnected = 1;
             return;
         }
         if (kr == (kern_return_t)0xe000404f && g_if0) {
             (*g_if0)->ClearPipeStallBothEnds(g_if0, g_pipe_out);
-        }
-        resync_playback();
-        x->start_frame = g_next_isoc_frame;
-        g_next_isoc_frame += 1;
-        kr = (*g_if0)->LowLatencyWriteIsochPipeAsync(
-            g_if0, g_pipe_out, x->audio, x->start_frame,
-            ISOC_FRAMES_PER_XFER, 1, x->frames, on_pb_complete, x);
-        if (kr != kIOReturnSuccess && is_usb_fatal_error(kr)) {
-            fprintf(stderr, "[!] submit_playback retry fatal error: 0x%08x\n", kr);
-            g_disconnected = 1;
         }
     }
 }
@@ -828,7 +914,7 @@ static void cleanup_hardware(void) {
     g_phase_accum = 0;
     g_feedback_synced = false;
     g_fb_skip = 8;
-    s_buffering = true;
+    reset_playback_sync_state();
     g_chime_frames_left = 0;
 }
 
@@ -983,6 +1069,7 @@ static bool try_init_hardware(void) {
         atomic_store_explicit(&g_shm->pb_rd, wr, memory_order_release);
         uint32_t cap_w = atomic_load_explicit(&g_shm->cap_wr, memory_order_relaxed);
         atomic_store_explicit(&g_shm->cap_rd, cap_w, memory_order_release);
+        s_last_io_epoch = atomic_load_explicit(&g_shm->hal_io_epoch, memory_order_relaxed);
     }
 
     /* Setup Playback Low-Latency Transfers */
@@ -1001,7 +1088,7 @@ static bool try_init_hardware(void) {
 
     g_next_isoc_frame = 0;
     resync_playback();
-    s_buffering = true;
+    reset_playback_sync_state();
 
     for (int i = 0; i < NUM_PLAYBACK_XFERS; i++) {
         submit_playback(&g_pb_xfers[i]);

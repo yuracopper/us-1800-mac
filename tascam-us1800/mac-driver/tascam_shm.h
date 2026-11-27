@@ -6,15 +6,15 @@
 
 #define TASCAM_SHM_NAME             "/tascam_us1800_shm"
 #define TASCAM_SHM_MAGIC            0x54313830 // 'T180'
-#define TASCAM_SHM_VERSION          3
+#define TASCAM_SHM_VERSION          4
 
 #define TASCAM_IN_CHANNELS          16
 #define TASCAM_OUT_CHANNELS         4
 
 /* Latency Profiles switchable live from GUI / Control Panel */
-#define TASCAM_MODE_LOW_LATENCY     0  /* Ultra-Low Latency (Live Guitar/Vocal Monitoring, ~3.5ms RTL) */
-#define TASCAM_MODE_BALANCED        1  /* Balanced Studio (Recording & Mixing, ~7ms RTL) */
-#define TASCAM_MODE_SAFE            2  /* Safe Conservative (Heavy DAW projects, background audio, 46ms RTL) */
+#define TASCAM_MODE_LOW_LATENCY     0  /* Low Latency (Live Monitoring, ~12-13ms RTL) */
+#define TASCAM_MODE_BALANCED        1  /* Balanced Studio (Recording & Mixing, ~16ms RTL) */
+#define TASCAM_MODE_SAFE            2  /* Safe Conservative (Heavy DAW projects) */
 
 #define TASCAM_CONF_PATH            "/var/tmp/tascam_mode.conf"
 
@@ -49,6 +49,11 @@ typedef struct {
     _Atomic uint32_t master_mute;        /* 0 = unmuted, 1 = muted */
     float master_volume;                 /* 0.0f to 1.0f */
     _Atomic uint32_t latency_mode;       /* 0 = Low Latency, 1 = Balanced, 2 = Safe */
+
+    /* HAL IO synchronization & observed burst size (version 4+) */
+    _Atomic uint32_t hal_io_running;       /* 1 while any CoreAudio client has IO running */
+    _Atomic uint32_t hal_io_epoch;         /* Incremented strictly on HAL 0->1 StartIO transition */
+    _Atomic uint32_t hal_io_buffer_frames; /* Latest inIOBufferFrameSize seen in DoIOOperation */
 } TascamSharedBuffer;
 
 #endif /* TASCAM_SHM_H */

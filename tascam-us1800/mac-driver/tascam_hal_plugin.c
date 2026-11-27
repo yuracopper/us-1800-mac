@@ -15,6 +15,7 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <sys/syslog.h>
@@ -114,11 +115,11 @@ static UInt32 get_current_safety_offset(void) {
     init_tascam_shm();
     if (g_tascam_shm) {
         uint32_t mode = atomic_load_explicit(&g_tascam_shm->latency_mode, memory_order_relaxed);
-        if (mode == TASCAM_MODE_LOW_LATENCY) return 32;
+        if (mode == TASCAM_MODE_LOW_LATENCY) return 24;
         if (mode == TASCAM_MODE_BALANCED) return 48;
         return 64;
     }
-    return 32;
+    return 24;
 }
 
 #ifndef kAudioDevicePropertyDeviceIsConnected
@@ -2840,9 +2841,9 @@ static OSStatus	BlackHole_GetDevicePropertyData(AudioServerPlugInDriverRef inDri
 		case kAudioDevicePropertyLatency:
 			FailWithAction(inDataSize < sizeof(UInt32), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetDevicePropertyData: not enough space for the return value of kAudioDevicePropertyLatency for the device");
 			if (inAddress->mScope == kAudioObjectPropertyScopeOutput) {
-				*((UInt32*)outData) = 176; /* 4ms USB isoc transfer pipeline */
+				*((UInt32*)outData) = 352; /* 8ms USB isoc transfer pipeline (8 xfers @ 44.1kHz) */
 			} else {
-				*((UInt32*)outData) = 32;  /* 32 frames capture buffer */
+				*((UInt32*)outData) = 48;  /* USB bulk capture buffer */
 			}
 			*outDataSize = sizeof(UInt32);
 			break;
@@ -3428,7 +3429,7 @@ static OSStatus	BlackHole_GetStreamPropertyData(AudioServerPlugInDriverRef inDri
 		case kAudioStreamPropertyLatency:
 			//	This property returns any additional presentation latency the stream has.
 			FailWithAction(inDataSize < sizeof(UInt32), theAnswer = kAudioHardwareBadPropertySizeError, Done, "BlackHole_GetStreamPropertyData: not enough space for the return value of kAudioStreamPropertyStartingChannel for the stream");
-			*((UInt32*)outData) = kLatency_Frame_Size;
+			*((UInt32*)outData) = 0; /* Full device pipeline latency reported via kAudioDevicePropertyLatency */
 			*outDataSize = sizeof(UInt32);
 			break;
 
@@ -4602,24 +4603,25 @@ static OSStatus	BlackHole_StartIO(AudioServerPlugInDriverRef inDriver, AudioObje
 	pthread_mutex_lock(&gPlugIn_StateMutex);
 	
     
+    init_tascam_shm();
+    UInt64 io_before = gDevice_IOIsRunning + gDevice2_IOIsRunning;
+
     if (inDeviceObjectID == kObjectID_Device) { gDevice_IOIsRunning += 1; }
     if (inDeviceObjectID == kObjectID_Device2) { gDevice2_IOIsRunning += 1; }
     
-    // initialize timing and shared memory
-    if ((gDevice_IOIsRunning || gDevice2_IOIsRunning))
+    // Initialize timing and signal SHM epoch ONLY on idle -> active (0 -> 1) transition.
+    // Never clobber AnchorHostTime or capture pointers while another client is already running.
+    if (io_before == 0 && (gDevice_IOIsRunning || gDevice2_IOIsRunning))
     {
         gDevice_NumberTimeStamps = 0;
         gDevice_AnchorSampleTime = 0;
         gDevice_AnchorHostTime = mach_absolute_time();
         gDevice_PreviousTicks = 0;
-        init_tascam_shm();
         if (g_tascam_shm) {
-            uint32_t cap_w = atomic_load_explicit(&g_tascam_shm->cap_wr, memory_order_relaxed);
-            atomic_store_explicit(&g_tascam_shm->cap_rd, cap_w, memory_order_relaxed);
-            if (gDevice_IOIsRunning == 1 && gDevice2_IOIsRunning == 0) {
-                uint32_t r = atomic_load_explicit(&g_tascam_shm->pb_rd, memory_order_relaxed);
-                atomic_store_explicit(&g_tascam_shm->pb_wr, r, memory_order_relaxed);
-            }
+            uint32_t cap_w = atomic_load_explicit(&g_tascam_shm->cap_wr, memory_order_acquire);
+            atomic_store_explicit(&g_tascam_shm->cap_rd, cap_w, memory_order_release);
+            atomic_store_explicit(&g_tascam_shm->hal_io_running, 1, memory_order_release);
+            atomic_fetch_add_explicit(&g_tascam_shm->hal_io_epoch, 1, memory_order_acq_rel);
         }
     }
     
@@ -4654,6 +4656,9 @@ static OSStatus	BlackHole_StopIO(AudioServerPlugInDriverRef inDriver, AudioObjec
     if (inDeviceObjectID == kObjectID_Device) { gDevice_IOIsRunning -= 1; }
     if (inDeviceObjectID == kObjectID_Device2) { gDevice2_IOIsRunning -= 1; }
     
+    if (gDevice_IOIsRunning == 0 && gDevice2_IOIsRunning == 0 && g_tascam_shm) {
+        atomic_store_explicit(&g_tascam_shm->hal_io_running, 0, memory_order_release);
+    }
 // StopIO complete
 	
 	//	unlock the state lock
@@ -4819,7 +4824,11 @@ static OSStatus	BlackHole_DoIOOperation(AudioServerPlugInDriverRef inDriver, Aud
     // Keep track of last outputSampleTime and the cleared buffer status.
     static Float64 lastOutputSampleTime = 0;
     static Boolean isBufferClear = true;
-    
+
+    if (g_tascam_shm && inIOBufferFrameSize >= 16 && inIOBufferFrameSize <= 4096) {
+        atomic_store_explicit(&g_tascam_shm->hal_io_buffer_frames, inIOBufferFrameSize, memory_order_relaxed);
+    }
+
     // 1. CoreAudio / DAW recording 16 channels of input from TASCAM hardware
     if(inOperationID == kAudioServerPlugInIOOperationReadInput)
     {
@@ -4828,44 +4837,135 @@ static OSStatus	BlackHole_DoIOOperation(AudioServerPlugInDriverRef inDriver, Aud
         UInt32 needed_frames = inIOBufferFrameSize;
         bool delivered = false;
 
+        static uint32_t s_last_cap_epoch = 0;
+        static double   s_cap_frac = 0.0;
+        static double   s_cap_step = 1.0;
+        static double   s_cap_bias = 0.0;
+        static uint32_t s_cap_frames_acc = 0;
+        static uint32_t s_cap_min_rem = 999999;
+
         if (g_tascam_shm && atomic_load_explicit(&g_tascam_shm->engine_running, memory_order_relaxed)) {
+            uint32_t cur_epoch = atomic_load_explicit(&g_tascam_shm->hal_io_epoch, memory_order_acquire);
+            if (cur_epoch != s_last_cap_epoch) {
+                s_last_cap_epoch = cur_epoch;
+                s_cap_frac = 0.0;
+                s_cap_step = 1.0;
+                s_cap_bias = 0.0;
+                s_cap_frames_acc = 0;
+                s_cap_min_rem = 999999;
+            }
+
             uint32_t wr = atomic_load_explicit(&g_tascam_shm->cap_wr, memory_order_acquire);
             uint32_t rd = atomic_load_explicit(&g_tascam_shm->cap_rd, memory_order_relaxed);
             uint32_t avail = (wr - rd) & TASCAM_RING_MASK;
 
-            /* Dynamic capture cushion & backlog threshold based on profile */
+            /* Excess cushion BEYOND needed_frames so any CoreAudio inIOBufferFrameSize (16..2048) works */
             uint32_t mode = atomic_load_explicit(&g_tascam_shm->latency_mode, memory_order_relaxed);
-            uint32_t target_cap_cushion;
-            uint32_t max_backlog;
+            uint32_t excess_target;
+            uint32_t snap_threshold;
             if (mode == TASCAM_MODE_LOW_LATENCY) {
-                target_cap_cushion = 32;  /* ~0.7ms */
-                max_backlog = 96;         /* ~2.1ms */
+                excess_target = 48;    /* ~1.1ms safety cushion beyond needed_frames */
+                snap_threshold = 256;  /* ~5.8ms excess triggers instant snap */
             } else if (mode == TASCAM_MODE_BALANCED) {
-                target_cap_cushion = 64;  /* ~1.4ms */
-                max_backlog = 192;
+                excess_target = 96;    /* ~2.2ms */
+                snap_threshold = 384;
             } else {
-                target_cap_cushion = 128; /* ~2.9ms */
-                max_backlog = 384;
+                excess_target = 160;   /* ~3.6ms */
+                snap_threshold = 640;
             }
 
-            if (avail > max_backlog || avail > 30000) {
-                /* Snap rd to target cushion if idle or lagged */
-                rd = (wr - target_cap_cushion) & TASCAM_RING_MASK;
-                avail = target_cap_cushion;
+            uint32_t target_avail = needed_frames + excess_target;
+            uint32_t max_avail = needed_frames + snap_threshold;
+            if (avail > max_avail || avail > 30000) {
+                /* Snap rd cleanly and persist immediately so excess latency never lingers */
+                rd = (wr - target_avail) & TASCAM_RING_MASK;
+                avail = target_avail;
+                atomic_store_explicit(&g_tascam_shm->cap_rd, rd, memory_order_release);
+                s_cap_frac = 0.0;
+                s_cap_step = 1.0;
+                s_cap_bias = 0.0;
+                s_cap_frames_acc = 0;
+                s_cap_min_rem = 999999;
             }
 
-            if (avail >= needed_frames) {
+            bool use_exact = (s_cap_step == 1.0 && s_cap_frac == 0.0);
+            if (needed_frames > 0 && avail >= needed_frames) {
                 float in_pk[16] = {0};
-                for (UInt32 f = 0; f < needed_frames; f++) {
-                    uint32_t slot = (rd + f) & TASCAM_RING_MASK;
-                    const float *src_in = &g_tascam_shm->cap_ring[slot * TASCAM_IN_CHANNELS];
-                    memcpy(&dst[f * TASCAM_IN_CHANNELS], src_in, TASCAM_IN_CHANNELS * sizeof(float));
-                    for (int c = 0; c < 16; c++) {
-                        float abs_v = fabsf(src_in[c]);
-                        if (abs_v > in_pk[c]) in_pk[c] = abs_v;
+                uint32_t consumed = 0;
+                if (use_exact) {
+                    for (UInt32 f = 0; f < needed_frames; f++) {
+                        uint32_t slot = (rd + f) & TASCAM_RING_MASK;
+                        const float *src_in = &g_tascam_shm->cap_ring[slot * TASCAM_IN_CHANNELS];
+                        memcpy(&dst[f * TASCAM_IN_CHANNELS], src_in, TASCAM_IN_CHANNELS * sizeof(float));
+                        for (int c = 0; c < 16; c++) {
+                            float abs_v = fabsf(src_in[c]);
+                            if (abs_v > in_pk[c]) in_pk[c] = abs_v;
+                        }
+                    }
+                    consumed = needed_frames;
+                } else {
+                    for (UInt32 f = 0; f < needed_frames; f++) {
+                        double pos = s_cap_frac + (double)f * s_cap_step;
+                        uint32_t idx0 = (uint32_t)pos;
+                        float frac = (float)(pos - (double)idx0);
+                        if (idx0 >= avail) {
+                            idx0 = avail - 1;
+                            frac = 0.0f;
+                        }
+                        uint32_t s0 = (rd + idx0) & TASCAM_RING_MASK;
+                        uint32_t s1 = (idx0 + 1 < avail) ? ((rd + idx0 + 1) & TASCAM_RING_MASK) : s0;
+                        const float *p0 = &g_tascam_shm->cap_ring[s0 * TASCAM_IN_CHANNELS];
+                        const float *p1 = &g_tascam_shm->cap_ring[s1 * TASCAM_IN_CHANNELS];
+                        float *out_f = &dst[f * TASCAM_IN_CHANNELS];
+                        for (int c = 0; c < 16; c++) {
+                            float val = p0[c] + frac * (p1[c] - p0[c]);
+                            out_f[c] = val;
+                            float abs_v = fabsf(val);
+                            if (abs_v > in_pk[c]) in_pk[c] = abs_v;
+                        }
+                    }
+                    double end_pos = s_cap_frac + (double)needed_frames * s_cap_step;
+                    consumed = (uint32_t)end_pos;
+                    if (consumed >= avail) {
+                        consumed = avail;
+                        s_cap_frac = 0.0;
+                    } else {
+                        s_cap_frac = end_pos - (double)consumed;
                     }
                 }
-                atomic_store_explicit(&g_tascam_shm->cap_rd, (rd + needed_frames) & TASCAM_RING_MASK, memory_order_release);
+
+                atomic_store_explicit(&g_tascam_shm->cap_rd, (rd + consumed) & TASCAM_RING_MASK, memory_order_release);
+
+                /* Track minimum remaining cushion over ~200ms and glide smoothly via ASRC */
+                uint32_t rem = (avail >= consumed) ? (avail - consumed) : 0;
+                if (rem < s_cap_min_rem) s_cap_min_rem = rem;
+                s_cap_frames_acc += needed_frames;
+                uint32_t sr = atomic_load_explicit(&g_tascam_shm->sample_rate, memory_order_relaxed);
+                if (sr < 44100) sr = 44100;
+                if (s_cap_frames_acc >= sr / 5) {
+                    int32_t err = (int32_t)s_cap_min_rem - (int32_t)excess_target;
+                    double prop = 0.0;
+                    if (err > 12 || err < -12) {
+                        double norm_err = (double)err / (double)sr;
+                        s_cap_bias += norm_err * 0.25;
+                        if (s_cap_bias > 0.002) s_cap_bias = 0.002;
+                        if (s_cap_bias < -0.002) s_cap_bias = -0.002;
+                        prop = norm_err * 2.0;
+                        if (prop > 0.003) prop = 0.003;
+                        if (prop < -0.003) prop = -0.003;
+                    }
+                    double target_step = 1.0 + s_cap_bias + prop;
+                    if (target_step > 1.003) target_step = 1.003;
+                    if (target_step < 0.997) target_step = 0.997;
+                    s_cap_step = s_cap_step * 0.5 + target_step * 0.5;
+                    if (fabs(s_cap_step - 1.0) < 0.00003 && prop == 0.0 && fabs(s_cap_bias) < 0.00003) {
+                        s_cap_step = 1.0;
+                        if (s_cap_frac < 0.02 || s_cap_frac > 0.98) s_cap_frac = 0.0;
+                    }
+                    s_cap_frames_acc = 0;
+                    s_cap_min_rem = 999999;
+                }
+
                 for (int c = 0; c < 16; c++) {
                     if (in_pk[c] > g_tascam_shm->in_peak[c]) {
                         g_tascam_shm->in_peak[c] = in_pk[c];
